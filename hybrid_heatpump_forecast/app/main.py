@@ -18,6 +18,7 @@ The bivalence temperature can be learned from real switches recorded by the
 "Hybrid gas switch logger" blueprint (input_text history), see README.
 """
 import json
+import math
 import os
 import time
 from datetime import datetime, timedelta
@@ -25,7 +26,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 print(f"Hybrid Heatpump Energy Forecast v{VERSION} starting..", flush=True)
 
 OPTIONS_PATH = "/data/options.json"
@@ -67,6 +68,7 @@ ON_GAS_ENTITY = opt("on_gas_entity", "input_boolean.hybrid_on_gas")             
 CREATE_HELPERS = bool(cfg.get("create_helpers", True))
 WEATHER_MODEL = opt("weather_model")                     # Open-Meteo model, empty = best_match
 OUTDOOR_ENTITY = opt("outdoor_temp_entity")              # measured outdoor temp, for the model comparison
+FALLBACK_WEATHER = opt("fallback_weather_entity")        # HA weather entity used when Open-Meteo is down, empty = auto
 COMPARE_MODELS = ["best_match", "knmi_seamless", "meteofrance_seamless", "icon_seamless",
                   "ecmwf_ifs025", "ukmo_seamless", "gfs_seamless"]
 _compare_done_for = None
@@ -219,20 +221,20 @@ def create_missing_helpers(states: dict):
 
 
 # ---------------- weather ----------------
-def fetch_weather(lat, lon, tz_name, now: datetime):
+def fetch_weather(lat, lon, tz_name, now: datetime, attempts: int = 2):
     """48 hourly (start, temperature, radiation W/m2) from the current hour,
     aligned on Open-Meteo's own timestamps."""
     params = {"latitude": lat, "longitude": lon,
               "hourly": "temperature_2m,shortwave_radiation",
               "forecast_days": 3, "timezone": tz_name,
               **({"models": WEATHER_MODEL} if WEATHER_MODEL else {})}
-    for attempt in range(4):                       # Open-Meteo returns 503 now and then
+    for attempt in range(attempts):                # Open-Meteo returns 503 now and then
         try:
             r = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=15)
             r.raise_for_status()
             break
         except requests.RequestException as e:
-            if attempt == 3:
+            if attempt == attempts - 1:
                 raise
             log(f"  ! Open-Meteo attempt {attempt + 1} failed ({e}), retrying in {30 * (attempt + 1)} s")
             time.sleep(30 * (attempt + 1))
@@ -248,6 +250,104 @@ def fetch_weather(lat, lon, tz_name, now: datetime):
         if len(out) == 48:
             break
     return out
+
+
+# Cloud cover (%) assumed for a forecast hour that only gives a condition.
+CLOUD_BY_CONDITION = {"sunny": 5, "clear-night": 5, "windy": 40, "partlycloudy": 50,
+                      "windy-variant": 60, "cloudy": 90, "rainy": 95, "snowy": 95,
+                      "lightning": 95, "fog": 100, "pouring": 100, "snowy-rainy": 100,
+                      "hail": 100, "lightning-rainy": 100, "exceptional": 90}
+
+
+def clear_sky_ghi(t: datetime, lat: float, lon: float) -> float:
+    """Clear-sky global horizontal irradiance (W/m2) at time t: NOAA sun
+    position with the Haurwitz clear-sky model."""
+    u = t.astimezone(ZoneInfo("UTC"))
+    hour = u.hour + u.minute / 60
+    g = 2 * math.pi / 365 * (u.timetuple().tm_yday - 1 + (hour - 12) / 24)
+    decl = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g) - 0.006758 * math.cos(2 * g)
+            + 0.000907 * math.sin(2 * g) - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    eqt = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g)
+                    - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
+    hour_angle = math.radians((hour * 60 + eqt + 4 * lon) / 4 - 180)
+    la = math.radians(lat)
+    cosz = math.sin(la) * math.sin(decl) + math.cos(la) * math.cos(decl) * math.cos(hour_angle)
+    return 1098 * cosz * math.exp(-0.057 / cosz) if cosz > 0.01 else 0.0
+
+
+def ha_weather_candidates(states: dict) -> list:
+    """Weather entities to try when Open-Meteo is down: the configured one, or
+    every available entity with an hourly forecast that is not Open-Meteo itself,
+    the ones that report cloud cover (met.no, OpenWeatherMap) first."""
+    if FALLBACK_WEATHER:
+        return [FALLBACK_WEATHER]
+    pref = ["met.no", "openweathermap", "tomorrow.io", "meteo.be", "buienradar"]
+    found = []
+    for eid, s in states.items():
+        a = s.get("attributes", {})
+        attribution = str(a.get("attribution", "")).lower()
+        if (not eid.startswith("weather.") or s.get("state") in ("unavailable", "unknown")
+                or "open-meteo" in attribution or not int(a.get("supported_features") or 0) & 2):
+            continue                               # bit 2 = hourly forecast
+        rank = next((i for i, p in enumerate(pref) if p in attribution), len(pref))
+        found.append((rank, eid))
+    return [eid for _, eid in sorted(found)]
+
+
+def fetch_weather_ha(entity: str, lat, lon, tz_name, now: datetime):
+    """Same shape as fetch_weather, from a Home Assistant weather entity's hourly
+    forecast (weather.get_forecasts). The radiation is not in HA forecasts: it is
+    estimated from the clear-sky irradiance and the cloud cover (Kasten-Czeplak),
+    as the mean of the hour ending at the timestamp, like Open-Meteo."""
+    r = requests.post(f"{HA_URL}/api/services/weather/get_forecasts?return_response", headers=HEADERS,
+                      json={"entity_id": entity, "type": "hourly"}, timeout=20)
+    r.raise_for_status()
+    forecast = r.json()["service_response"][entity]["forecast"]
+    tz = ZoneInfo(tz_name)
+    this_hour = now.replace(minute=0, second=0, microsecond=0)
+    out = []
+    for f in forecast:
+        temp = f.get("temperature")
+        try:
+            start = datetime.fromisoformat(f["datetime"]).astimezone(tz)
+        except (KeyError, ValueError, TypeError):
+            continue
+        if start < this_hour or temp is None:
+            continue
+        if out and start != out[-1][0] + timedelta(hours=1):
+            break                                  # stop at the first gap (3/6-hourly tail)
+        cloud = f.get("cloud_coverage")
+        if cloud is None:
+            cloud = CLOUD_BY_CONDITION.get(f.get("condition"), 70)
+        clear = sum(clear_sky_ghi(start - timedelta(minutes=m), lat, lon) for m in (52, 37, 22, 7)) / 4
+        rad = clear * (1 - 0.75 * (max(0.0, min(100.0, float(cloud))) / 100) ** 3.4)
+        out.append((start, float(temp), round(rad, 1)))
+        if len(out) == 48:
+            break
+    return out
+
+
+def get_weather(lat, lon, tz_name, now: datetime, states: dict):
+    """Weather from Open-Meteo, or from a Home Assistant weather entity when
+    Open-Meteo is down. Returns (hours, source description)."""
+    try:
+        w = fetch_weather(lat, lon, tz_name, now)
+        if w:
+            return w, f"Open-Meteo {WEATHER_MODEL or 'best_match'}"
+        log("  ! Open-Meteo returned no usable hours")
+    except Exception as e:
+        log(f"  ! Open-Meteo unavailable ({e}), falling back to a Home Assistant weather entity")
+    for eid in ha_weather_candidates(states):
+        try:
+            w = fetch_weather_ha(eid, lat, lon, tz_name, now)
+        except Exception as e:
+            log(f"  ! fallback {eid} failed ({e})")
+            continue
+        if len(w) >= 24:
+            return w, f"{eid} (fallback, sun estimated from cloud cover)"
+        log(f"  ! fallback {eid}: only {len(w)} consecutive hourly values, skipped")
+    raise RuntimeError("no weather forecast: Open-Meteo is down and no Home Assistant weather "
+                       "entity gave 24+ hourly values (option fallback_weather_entity)")
 
 
 def hourly_means_from_history(entity_id: str, start: datetime, end: datetime, tz) -> dict:
@@ -465,10 +565,8 @@ def run_forecast(ha_config: dict):
     log(f"Now        : indoor {indoor:.2f} °C ({INDOOR_ENTITY or 'no sensor, using setpoint'}{above}) | "
         f"today so far: HP {hp_act:.2f} kWh elec, gas {gas_txt}")
 
-    weather = fetch_weather(lat, lon, tz_name, now)
-    if not weather:
-        raise RuntimeError("Open-Meteo returned no usable hours")
-    log(f"Weather    : Open-Meteo {WEATHER_MODEL or 'best_match'} {lat:.2f},{lon:.2f}, "
+    weather, weather_src = get_weather(lat, lon, tz_name, now, states)
+    log(f"Weather    : {weather_src} {lat:.2f},{lon:.2f}, "
         f"{len(weather)} h from {weather[0][0]:%a %H:%M} | "
         f"now {weather[0][1]:.1f} °C, {weather[0][2]:.0f} W/m²")
 
@@ -585,7 +683,7 @@ def run_forecast(ha_config: dict):
              "cop_plus7": cop_p7, "cop_minus7": cop_m7, "hp_max_kw": hp_max,
              "internal_gains_kw": gains, "solar_gain_m2": solar_m2, "boiler_max_kw": boiler_max,
              "boiler_efficiency": BOILER_EFF, "balance_temp": round(balance, 1),
-             "energy_cost_ratio": ratio, "version": VERSION}
+             "energy_cost_ratio": ratio, "weather_source": weather_src, "version": VERSION}
 
     sp = SENSOR_PREFIX
     kwh = {"unit_of_measurement": "kWh", "device_class": "energy"}
@@ -611,7 +709,8 @@ def run_forecast(ha_config: dict):
                 "friendly_name": "Hybrid simulated indoor temperature"})
     set_sensor(f"sensor.{sp}_forecast_temperature_48h", temp_hourly[0]["temperature"],
                {"unit_of_measurement": "°C", "device_class": "temperature",
-                "friendly_name": "Hybrid forecast outdoor temperature", "hourly": temp_hourly})
+                "friendly_name": "Hybrid forecast outdoor temperature", "hourly": temp_hourly,
+                "weather_source": weather_src})
     log(f"Published  : 10 sensors in {time.monotonic() - t_start:.1f} s")
 
 
@@ -634,7 +733,8 @@ def main():
     log(f"Options    : HA {HA_URL}, timezone {tz_name}, boiler efficiency {BOILER_EFF}, "
         f"indoor {INDOOR_ENTITY or '-'}, HP today {HP_TODAY_ENTITY or '-'}, gas today {GAS_TODAY_ENTITY or '-'}, "
         f"cost ratio {RATIO_ENTITY or '-'}, switch history {SWITCH_HISTORY_ENTITY}, "
-        f"return temp {RETURN_TEMP_ENTITY or '-'}, on gas {ON_GAS_ENTITY or '-'}")
+        f"return temp {RETURN_TEMP_ENTITY or '-'}, on gas {ON_GAS_ENTITY or '-'}, "
+        f"weather fallback {FALLBACK_WEATHER or 'auto'}")
     log(f"Forecast log: {FORECAST_LOG}")
     for value, name, effect in (
             (INDOOR_ENTITY, "indoor_temp_entity", "simulation starts at the setpoint"),

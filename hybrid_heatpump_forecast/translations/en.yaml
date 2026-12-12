@@ -35,6 +35,13 @@ configuration:
     description: >-
       Optional. Outdoor sensor used once a day to compare Open-Meteo models with reality
       (log line "Models"), e.g. the hybrid controller's own outdoor sensor.
+  fallback_weather_entity:
+    name: Fallback weather entity
+    description: >-
+      Home Assistant weather entity used when Open-Meteo is down (e.g. weather.forecast_home
+      from Met.no). Empty = automatic: the first available entity with an hourly forecast that
+      is not Open-Meteo, entities reporting cloud cover first. The sun radiation is estimated
+      from the cloud cover.
   switch_history_entity:
     name: Switch history helper
     description: input_text written by the gas switch logger blueprint. Default input_text.hybrid_gas_switch_history.

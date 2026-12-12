@@ -110,7 +110,10 @@ in that house, for reference:
 
 - **Home Assistant OS or Supervised** (apps need the Supervisor).
   `aarch64` and `amd64` are supported.
-- Internet access from Home Assistant to `api.open-meteo.com`.
+- Internet access from Home Assistant to `api.open-meteo.com`. When Open-Meteo is
+  down the app falls back to a Home Assistant weather entity with an hourly forecast
+  (e.g. Met.no, OpenWeatherMap; option `fallback_weather_entity`), estimating the
+  sun radiation from its cloud cover.
 - A hybrid heating system: heat pump + gas boiler, where the gas is used for
   space heating only (if the boiler also makes hot water, the switch logger will
   also log hot-water runs; see [Limitations](#limitations)).

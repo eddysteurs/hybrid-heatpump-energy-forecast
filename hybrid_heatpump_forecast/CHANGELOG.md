@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.4.0
+- Weather fallback: when Open-Meteo is down (or returns no hours) the forecast now
+  uses the hourly forecast of a Home Assistant weather entity
+  (`weather.get_forecasts`) instead of skipping the run and leaving the sensors
+  stale. New option `fallback_weather_entity`; empty picks the first available
+  weather entity with an hourly forecast that is not Open-Meteo, Met.no and
+  OpenWeatherMap (which report cloud cover) first. HA forecasts have no
+  radiation, so it is estimated from the clear-sky irradiance (NOAA sun position,
+  Haurwitz) and the cloud cover (Kasten-Czeplak), or from the condition when no
+  cloud cover is given. Only consecutive hourly values are used; at least 24 h
+  are required.
+- Open-Meteo is tried twice (one retry after 30 s) before falling back, instead
+  of four times over three minutes.
+- The weather source is logged and published as `weather_source` (model attribute
+  of `sensor.hybrid_electricity_48h` and on `sensor.hybrid_forecast_temperature_48h`).
+
 ## 2.3.0
 - Hysteresis: after a full switch to gas the forecast now stays on gas until the
   outdoor temperature reaches the last return-to-heat-pump temperature recorded by

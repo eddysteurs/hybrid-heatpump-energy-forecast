@@ -1,5 +1,5 @@
 name: Hybrid Heatpump Energy Forecast
-version: "2.3.0"
+version: "2.4.0"
 slug: hybrid_heatpump_forecast
 description: >-
   48 h forecast of heat demand, heat pump electricity and gas for a hybrid
@@ -23,6 +23,7 @@ options:
   energy_cost_ratio_entity: ""
   weather_model: ""
   outdoor_temp_entity: ""
+  fallback_weather_entity: ""
 schema:
   boiler_efficiency: float(0.5,1.1)
   create_helpers: bool
@@ -32,6 +33,7 @@ schema:
   energy_cost_ratio_entity: str?
   weather_model: str?
   outdoor_temp_entity: str?
+  fallback_weather_entity: str?
   switch_history_entity: str?
   return_temp_entity: str?
   on_gas_entity: str?
